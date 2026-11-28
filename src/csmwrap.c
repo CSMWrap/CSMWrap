@@ -515,6 +515,105 @@ static int simple_wcsncmp(const CHAR16 *a, const CHAR16 *b, unsigned int n)
     return *a - *b;
 }
 
+/* ===== Bay Trail: random hang right after "CALL16" =====
+ * Between the "CALL16" print and the next one ("Disabling IOMMUs...") only
+ * GetMemoryMap + ExitBootServices run, so the hang is inside the firmware's
+ * ExitBootServices callbacks. Two protections:
+ *  1) pages below 1MB still owned by the firmware (AllocatePages failed) are not
+ *     zeroed before ExitBootServices (the original memset destroyed them while the
+ *     firmware was still alive); they are zeroed right after it.
+ *  2) UEFI USB drivers are disconnected (DisconnectController) while the UEFI timer
+ *     still runs, so their ExitBootServices callbacks have nothing left to stop
+ *     (csmwrap.ini: usb_disconnect = false to disable).
+ */
+static uint8_t bt_page_not_ours[256];   /* 1 = page <1MB not ours (firmware-owned) */
+
+static void bt_report_low_pages(void)
+{
+    unsigned n = 0, n_stub = 0;
+    printf("low pages owned by firmware (AllocatePages failed):");
+    for (unsigned p = 0; p < 256; p++) {
+        if (!bt_page_not_ours[p])
+            continue;
+        unsigned q = p;
+        while (q + 1 < 256 && bt_page_not_ours[q + 1])
+            q++;
+        printf(" %05x-%05x", p << 12, ((q + 1) << 12) - 1);
+        for (unsigned k = p; k <= q; k++) {
+            n++;
+            if ((k << 12) + 0x1000 > LOW_STUB_BASE && (k << 12) < CONVEN_END)
+                n_stub++;
+        }
+        p = q;
+    }
+    printf("%s\n", n ? "" : " none");
+    printf("%u firmware pages, %u inside 20000-9FBFF (low stub/PMM)\n", n, n_stub);
+}
+
+/* Zero [LOW_STUB_BASE, CONVEN_END). before_ebs=true: skip firmware-owned pages that
+ * do not hold the low_stub structure; before_ebs=false: zero the skipped ones. */
+static void bt_clear_low_stub(bool before_ebs)
+{
+    /* low_stub + thunk RealModeBuffer page (LegacyBiosInitializeThunkAndTable) */
+    uintptr_t stub_end = ((LOW_STUB_BASE + sizeof(struct low_stub) + 0xfff) & ~0xfffUL) + 0x1000;
+    for (uintptr_t a = LOW_STUB_BASE & ~0xfffUL; a < CONVEN_END; a += 0x1000) {
+        uintptr_t lo = a < LOW_STUB_BASE ? LOW_STUB_BASE : a;
+        uintptr_t hi = (a + 0x1000) > CONVEN_END ? CONVEN_END : a + 0x1000;
+        bool fw = bt_page_not_ours[a >> 12];
+        bool in_stub = lo < stub_end;
+        if (before_ebs) {
+            if (fw && !in_stub)
+                continue;              /* left to the firmware until after ExitBootServices */
+            if (fw && in_stub)
+                printf("WARNING: firmware page %05lx overwritten (low_stub)\n",
+                       (unsigned long)a);
+            memset((void *)lo, 0, hi - lo);
+        } else if (fw && !in_stub) {
+            memset((void *)lo, 0, hi - lo);
+        }
+    }
+}
+
+static unsigned long bt_ms(void)
+{
+    return (unsigned long)(get_nanoseconds_since_boot() / 1000000ULL);
+}
+
+/* Disconnect UEFI drivers from USB controllers (class 0C03) before ExitBootServices. */
+static void bt_disconnect_usb(void)
+{
+    EFI_GUID PciIoGuid = EFI_PCI_IO_PROTOCOL_GUID;
+    EFI_HANDLE *hb = NULL;
+    UINTN hc = 0;
+
+    if (!gConfig.usb_disconnect) {
+        printf("usb_disconnect = false, UEFI USB left running\n");
+        return;
+    }
+    if (gBS->LocateHandleBuffer(ByProtocol, &PciIoGuid, NULL, &hc, &hb) != EFI_SUCCESS)
+        return;
+
+    for (UINTN i = 0; i < hc; i++) {
+        EFI_PCI_IO_PROTOCOL *PciIo;
+        if (gBS->HandleProtocol(hb[i], &PciIoGuid, (VOID **)&PciIo) != EFI_SUCCESS)
+            continue;
+        UINT32 cls = 0;
+        if (PciIo->Pci.Read(PciIo, EfiPciIoWidthUint32, 0x08, 1, &cls) != EFI_SUCCESS)
+            continue;
+        if ((cls >> 16) != 0x0C03)     /* base 0C (serial bus), sub 03 (USB) */
+            continue;
+        UINTN Seg, Bus, Dev, Fn;
+        PciIo->GetLocation(PciIo, &Seg, &Bus, &Dev, &Fn);
+        printf("USB %02x:%02x.%x (prog-if %02x) DisconnectController...",
+               (unsigned)Bus, (unsigned)Dev, (unsigned)Fn, (unsigned)((cls >> 8) & 0xff));
+        unsigned long t0 = bt_ms();
+        EFI_STATUS st = gBS->DisconnectController(hb[i], NULL, NULL);
+        printf(" st=%lx in %lu ms\n", (unsigned long)st, bt_ms() - t0);
+    }
+    gBS->FreePool(hb);
+}
+/* ===== end Bay Trail ===== */
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     EFI_PHYSICAL_ADDRESS HiPmm;
@@ -555,6 +654,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     for (EFI_PHYSICAL_ADDRESS i = 0; i < 0x100000; i += EFI_PAGE_SIZE) {
         EFI_PHYSICAL_ADDRESS j = i;
         if (gBS->AllocatePages(AllocateAddress, EfiLoaderData, 1, &j) != EFI_SUCCESS) {
+            bt_page_not_ours[i >> 12] = 1;
             if (i < 0xa0000) {
                 printf("warning: Early AllocatePages() failed for address 0x%llx\n", (unsigned long long)i);
             }
@@ -656,6 +756,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         sfs_dir->Close(sfs_dir);
     }
 
+    bt_report_low_pages();
+
     if (unlock_bios_region()) {
         panic("Unable to unlock BIOS region\n");
     }
@@ -703,7 +805,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     }
 
     priv.low_stub = (struct low_stub *)LOW_STUB_BASE;
-    memset((void*)LOW_STUB_BASE, 0, CONVEN_END - LOW_STUB_BASE);
+    bt_clear_low_stub(true);   /* was memset(LOW_STUB_BASE..CONVEN_END) */
 
     set_smbios_table();
     priv.low_stub->boot_table.AcpiTable = priv.csm_efi_table->AcpiRsdPtrPointer;
@@ -737,7 +839,11 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
             priv.csm_efi_table->Compatibility16CallOffset);
 
     /* WARNING: No EFI Video afterwards */
+    printf("[%lu ms] video_prepare_exitbs\n", bt_ms());
     csmwrap_video_prepare_exitbs(&priv);
+
+    /* stop UEFI USB drivers while the UEFI timer still runs */
+    bt_disconnect_usb();
 
     /* WARNING: No EFI runtime service afterwards */
     UINTN efi_mmap_size = 0, efi_desc_size = 0, efi_mmap_key = 0;
@@ -749,6 +855,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         if (retries == 128) {
             panic("Failed to exit boot services\n");
         }
+
+        printf("[%lu ms] attempt %u: GetMemoryMap + ExitBootServices...\n",
+               bt_ms(), (unsigned)retries);
 
         efi_mmap_size = efi_mmap_alloc;
         Status = gBS->GetMemoryMap(&efi_mmap_size, efi_mmap, &efi_mmap_key,
@@ -775,7 +884,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
             break;
         }
         /* Key invalidated by a memory-map change - retry. */
+        printf("ExitBootServices st=%lx, retrying\n", (unsigned long)Status);
     }
+
+    printf("[%lu ms] ExitBootServices OK\n", bt_ms());
+    /* firmware-owned low pages are free now: finish zeroing */
+    bt_clear_low_stub(false);
 
     /* Boot services protocols (including serial I/O) are no longer usable */
     gBootServicesExited = true;

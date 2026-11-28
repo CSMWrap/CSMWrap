@@ -13,6 +13,7 @@ struct csmwrap_config gConfig = {
     .serial_baud = 115200,
     .vgabios_path = {0},
     .iommu_disable = true,
+    .usb_disconnect = true,
     .verbose = false,
     .vga_specified = false,
     .vga_bus = 0,
@@ -348,6 +349,14 @@ static void config_apply(const char *key, const char *val)
             printf("  iommu_disable = %s\n", v ? "true" : "false");
         } else {
             printf("  warning: invalid value for 'iommu_disable': %s\n", val);
+        }
+    } else if (streq_nocase(key, "usb_disconnect")) {
+        bool v;
+        if (parse_bool(val, &v)) {
+            gConfig.usb_disconnect = v;
+            printf("  usb_disconnect = %s\n", v ? "true" : "false");
+        } else {
+            printf("  warning: invalid value for 'usb_disconnect': %s\n", val);
         }
     } else if (streq_nocase(key, "verbose")) {
         bool v;
