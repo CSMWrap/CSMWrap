@@ -19,6 +19,7 @@ struct csmwrap_config {
     uint16_t serial_port;
     uint32_t serial_baud;
     CHAR16 vgabios_path[CONFIG_VGABIOS_PATH_MAX];
+    CHAR16 boot_image_path[CONFIG_VGABIOS_PATH_MAX];
     bool iommu_disable;
     bool usb_disconnect;   /* disconnect UEFI USB drivers before ExitBootServices */
     bool verbose;
